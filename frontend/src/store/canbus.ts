@@ -1,9 +1,21 @@
 import { defineStore } from 'pinia';
 import { ref, computed } from 'vue';
-import type { CanFrame, DbcMessage, BusStats } from '../types';
+import type {
+  CanFrame,
+  DbcMessage,
+  BusStats,
+  TimelineEvent,
+  TimelineEventType,
+  AnomalyType,
+  AnomalyEvent,
+  ManualMarkEvent
+} from '../types';
 import { parseDbc, decodeCanFrame, DEFAULT_DBC_CONTENT } from '../utils/dbc-parser';
 
 let frameIdCounter = 0;
+let eventIdCounter = 0;
+
+const MARK_COLORS = ['#EF4444', '#F59E0B', '#10B981', '#3B82F6', '#8B5CF6', '#EC4899'];
 
 export const useCanBusStore = defineStore('canbus', () => {
   const frames = ref<CanFrame[]>([]);
@@ -13,6 +25,9 @@ export const useCanBusStore = defineStore('canbus', () => {
   const filterText = ref('');
   const isCapturing = ref(false);
   const pollInterval = ref<number | null>(null);
+  const timelineEvents = ref<TimelineEvent[]>([]);
+  const activeFilters = ref<Set<TimelineEventType>>(new Set());
+  const lastFrameTime = ref<number>(0);
 
   const busStats = ref<BusStats>({
     totalFrames: 0,
@@ -52,6 +67,109 @@ export const useCanBusStore = defineStore('canbus', () => {
     return busStats.value.busLoad.toFixed(1);
   });
 
+  const filteredTimelineEvents = computed(() => {
+    let events = [...timelineEvents.value].sort((a, b) => a.timestamp - b.timestamp);
+    if (activeFilters.value.size > 0) {
+      events = events.filter(e => activeFilters.value.has(e.type));
+    }
+    return events;
+  });
+
+  const timelineStats = computed(() => {
+    const counts: Record<string, number> = {
+      capture_start: 0,
+      capture_stop: 0,
+      anomaly: 0,
+      manual_mark: 0,
+      export: 0,
+      dbc_load: 0,
+      clear: 0
+    };
+    for (const e of timelineEvents.value) {
+      counts[e.type] = (counts[e.type] || 0) + 1;
+    }
+    return counts;
+  });
+
+  function addTimelineEvent(event: Omit<TimelineEvent, 'id' | 'timestamp'> & { timestamp?: number }) {
+    const fullEvent: TimelineEvent = {
+      ...event,
+      id: `evt-${++eventIdCounter}`,
+      timestamp: event.timestamp ?? Date.now()
+    } as TimelineEvent;
+    timelineEvents.value.push(fullEvent);
+    if (timelineEvents.value.length > 500) {
+      timelineEvents.value = timelineEvents.value.slice(-500);
+    }
+    return fullEvent;
+  }
+
+  function detectAnomalies(frame: CanFrame): AnomalyEvent[] {
+    const anomalies: AnomalyEvent[] = [];
+    const now = Date.now();
+
+    if (lastFrameTime.value > 0 && now - lastFrameTime.value > 2000) {
+      anomalies.push({
+        id: '',
+        timestamp: now,
+        type: 'anomaly',
+        anomalyType: 'timeout',
+        severity: 'medium',
+        description: `帧间隔超时: 距离上一帧 ${((now - lastFrameTime.value) / 1000).toFixed(1)}s`,
+        relatedFrameId: frame.id,
+        details: { gapMs: now - lastFrameTime.value, threshold: 2000 }
+      });
+    }
+
+    const msgDef = dbcMessages.value.get(frame.arbitrationId);
+    if (msgDef) {
+      for (const signal of msgDef.signals) {
+        const value = frame.decoded[signal.name];
+        if (typeof value === 'number') {
+          if (value < signal.minValue || value > signal.maxValue) {
+            anomalies.push({
+              id: '',
+              timestamp: now,
+              type: 'anomaly',
+              anomalyType: 'signal_out_of_range',
+              severity: value < signal.minValue - (signal.maxValue - signal.minValue) * 0.5
+                || value > signal.maxValue + (signal.maxValue - signal.minValue) * 0.5
+                ? 'critical' : 'high',
+              description: `信号 ${signal.name} 越界: ${value}${signal.unit} (范围: ${signal.minValue}~${signal.maxValue})`,
+              relatedFrameId: frame.id,
+              details: {
+                signal: signal.name,
+                value,
+                min: signal.minValue,
+                max: signal.maxValue,
+                unit: signal.unit
+              }
+            });
+          }
+        }
+      }
+    }
+
+    if (busStats.value.busLoad > 65) {
+      const lastOverload = [...timelineEvents.value].reverse()
+        .find(e => e.type === 'anomaly' && (e as AnomalyEvent).anomalyType === 'bus_overload');
+      if (!lastOverload || now - lastOverload.timestamp > 5000) {
+        anomalies.push({
+          id: '',
+          timestamp: now,
+          type: 'anomaly',
+          anomalyType: 'bus_overload',
+          severity: busStats.value.busLoad > 85 ? 'critical' : 'high',
+          description: `总线负载过高: ${busStats.value.busLoad.toFixed(1)}%`,
+          details: { busLoad: busStats.value.busLoad, threshold: 65 }
+        });
+      }
+    }
+
+    lastFrameTime.value = now;
+    return anomalies;
+  }
+
   function addFrame(frame: CanFrame) {
     frames.value.push(frame);
     if (frames.value.length > 500) {
@@ -82,9 +200,17 @@ export const useCanBusStore = defineStore('canbus', () => {
 
     // Simulate bus load (random 15-45%)
     busStats.value.busLoad = 15 + Math.random() * 30;
+
+    const anomalies = detectAnomalies(frame);
+    for (const anomaly of anomalies) {
+      addTimelineEvent(anomaly);
+      busStats.value.errorCount++;
+    }
   }
 
   function clearFrames() {
+    const clearedFrameCount = frames.value.length;
+    const clearedEventCount = timelineEvents.value.length;
     frames.value = [];
     signals.value = new Map();
     busStats.value = {
@@ -96,10 +222,22 @@ export const useCanBusStore = defineStore('canbus', () => {
       lastUpdate: Date.now()
     };
     frameIdCounter = 0;
+    lastFrameTime.value = 0;
+    addTimelineEvent({
+      type: 'clear',
+      description: `已清除 ${clearedFrameCount} 帧数据和 ${clearedEventCount} 条事件`,
+      clearedFrameCount,
+      clearedEventCount
+    });
   }
 
   function loadMockDbc() {
     parseAndLoadDbc(DEFAULT_DBC_CONTENT);
+    addTimelineEvent({
+      type: 'dbc_load',
+      description: `加载 DBC 定义: ${dbcMessages.value.size} 条消息`,
+      messageCount: dbcMessages.value.size
+    });
   }
 
   function parseAndLoadDbc(text: string) {
@@ -159,11 +297,17 @@ export const useCanBusStore = defineStore('canbus', () => {
   function startCapture() {
     if (isCapturing.value) return;
     isCapturing.value = true;
+    lastFrameTime.value = 0;
 
-    // Load mock DBC if not loaded
-    if (dbcMessages.value.size === 0) {
+    const dbcPreloaded = dbcMessages.value.size > 0;
+    if (!dbcPreloaded) {
       loadMockDbc();
     }
+
+    addTimelineEvent({
+      type: 'capture_start',
+      description: dbcPreloaded ? '开始捕获 CAN 总线数据' : '开始捕获 CAN 总线数据（已自动加载 DBC）'
+    });
 
     pollInterval.value = window.setInterval(() => {
       const frame = generateMockFrame();
@@ -172,11 +316,61 @@ export const useCanBusStore = defineStore('canbus', () => {
   }
 
   function stopCapture() {
+    if (!isCapturing.value) return;
     isCapturing.value = false;
     if (pollInterval.value !== null) {
       clearInterval(pollInterval.value);
       pollInterval.value = null;
     }
+    addTimelineEvent({
+      type: 'capture_stop',
+      description: `停止捕获，累计 ${busStats.value.totalFrames} 帧`,
+      frameCount: busStats.value.totalFrames
+    });
+  }
+
+  function addManualMark(
+    description: string,
+    options: { relatedFrameId?: string; author?: string; color?: string; tags?: string[] } = {}
+  ) {
+    const color = options.color ?? MARK_COLORS[Math.floor(Math.random() * MARK_COLORS.length)];
+    const mark = addTimelineEvent({
+      type: 'manual_mark',
+      description,
+      relatedFrameId: options.relatedFrameId,
+      author: options.author ?? '当前用户',
+      color,
+      tags: options.tags
+    }) as ManualMarkEvent;
+    return mark;
+  }
+
+  function removeTimelineEvent(id: string) {
+    const idx = timelineEvents.value.findIndex(e => e.id === id);
+    if (idx !== -1) timelineEvents.value.splice(idx, 1);
+  }
+
+  function toggleTimelineFilter(type: TimelineEventType) {
+    if (activeFilters.value.has(type)) {
+      activeFilters.value.delete(type);
+    } else {
+      activeFilters.value.add(type);
+    }
+    activeFilters.value = new Set(activeFilters.value);
+  }
+
+  function clearTimelineFilters() {
+    activeFilters.value = new Set();
+  }
+
+  function logExport(format: 'csv' | 'json', fileName: string, recordCount: number) {
+    addTimelineEvent({
+      type: 'export',
+      description: `导出 ${recordCount} 条记录为 ${format.toUpperCase()} 文件`,
+      format,
+      recordCount,
+      fileName
+    });
   }
 
   function decodeFrame(frame: CanFrame): Record<string, number> {
@@ -204,8 +398,12 @@ export const useCanBusStore = defineStore('canbus', () => {
     filterText,
     busStats,
     isCapturing,
+    timelineEvents,
+    activeFilters,
     filteredFrames,
+    filteredTimelineEvents,
     busLoadPercent,
+    timelineStats,
     addFrame,
     clearFrames,
     loadMockDbc,
@@ -213,6 +411,12 @@ export const useCanBusStore = defineStore('canbus', () => {
     startCapture,
     stopCapture,
     decodeFrame,
-    exportFrames
+    exportFrames,
+    addTimelineEvent,
+    addManualMark,
+    removeTimelineEvent,
+    toggleTimelineFilter,
+    clearTimelineFilters,
+    logExport
   };
 });
